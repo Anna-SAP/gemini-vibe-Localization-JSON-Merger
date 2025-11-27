@@ -1,3 +1,4 @@
+
 // This function offloads the heavy ZIP processing to a Web Worker
 // to prevent the UI from freezing with large files.
 
@@ -10,6 +11,13 @@ export const processZipFile = (file: File): Promise<{ blob: Blob; preview: strin
         self.importScripts('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
 
         const processZipFileInWorker = async (file) => {
+            // Predefined language order for sorting the final output
+            const LANGUAGE_ORDER = [
+                'de-DE', 'en-AU', 'en-GB', 'es-419', 'es-ES', 'fi-FI', 'fr-CA', 
+                'fr-FR', 'it-IT', 'ja-JP', 'ko-KR', 'nl-NL', 'pt-BR', 'pt-PT', 
+                'zh-CN', 'zh-HK', 'zh-TW'
+            ];
+
             let zip;
             try {
                 // Access JSZip from the global scope (self) after importScripts.
@@ -18,15 +26,40 @@ export const processZipFile = (file: File): Promise<{ blob: Blob; preview: strin
                 throw new Error('Invalid ZIP file. The file may be corrupt or not a valid ZIP archive.');
             }
             
-            // Backslashes in the regex need to be escaped for the string literal.
-            const langFileRegex = /([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?)\\/trunk\\/opus_jsons\\/.+\\/source\\.json$/;
+            // Regex for complex structures, e.g., 'en-US/trunk/opus_jsons/source.json' or 'en-US/trunk/opus_jsons/.../source.json'
+            const complexStructureRegex = /([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?)\\/trunk\\/opus_jsons\\/(?:.+\\/)?source\\.json$/;
+            // Regex for simple structure, e.g., 'en-US.json'
+            const simpleStructureRegex = /^([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?)\\.json$/;
 
             const sourceFilePromises = [];
 
             zip.forEach((relativePath, zipEntry) => {
-                const match = relativePath.match(langFileRegex);
-                if (match && !zipEntry.dir) {
-                    const lang = match[1];
+                if (zipEntry.dir) {
+                    return;
+                }
+
+                let lang = null;
+                let match;
+
+                // Check for complex structure
+                match = relativePath.match(complexStructureRegex);
+                if (match) {
+                    lang = match[1];
+                } else {
+                    // Check for simple structure, possibly in a subdirectory
+                    const pathSegments = relativePath.split('/');
+                    const filename = pathSegments.pop();
+
+                    // Ignore macOS resource fork files and hidden files
+                    if (filename && !filename.startsWith('__MACOSX') && !filename.startsWith('.')) {
+                        match = filename.match(simpleStructureRegex);
+                        if (match) {
+                            lang = match[1];
+                        }
+                    }
+                }
+
+                if (lang) {
                     const promise = (async () => {
                         try {
                             const content = await zipEntry.async('string');
@@ -35,21 +68,26 @@ export const processZipFile = (file: File): Promise<{ blob: Blob; preview: strin
                             let translationData;
 
                             if (Array.isArray(jsonData)) {
-                                for (const item of jsonData) {
-                                    if (typeof item.key !== 'string' || typeof item.value !== 'string') {
-                                        throw new Error("contains an item with missing or invalid 'key' or 'value' fields.");
+                                // Support both existing key/value format and new opusID/stringValue format
+                                translationData = jsonData.reduce((acc, item) => {
+                                    if (item) {
+                                        if (typeof item.key === 'string' && typeof item.value === 'string') {
+                                            // Existing format: { "key": "...", "value": "..." }
+                                            acc.push({ key: item.key, value: item.value });
+                                        } else if (typeof item.opusID === 'string' && typeof item.stringValue === 'string') {
+                                            // New format: { "opusID": "...", "stringValue": "...", "pseudoHash": "..." }
+                                            acc.push({ key: item.opusID, value: item.stringValue });
+                                        }
                                     }
-                                }
-                                translationData = jsonData;
+                                    return acc;
+                                }, []);
                             } else if (typeof jsonData === 'object' && jsonData !== null) {
-                                translationData = Object.entries(jsonData).map(([key, value]) => {
-                                    if (typeof value !== 'string') {
-                                        throw new Error("contains a non-string value for key '" + key + "'.");
-                                    }
-                                    return { key, value };
-                                });
+                                // Existing format: Flat object { "key": "value" }
+                                translationData = Object.entries(jsonData)
+                                    .filter(([, value]) => typeof value === 'string')
+                                    .map(([key, value]) => ({ key, value }));
                             } else {
-                                throw new Error('is not in a supported format. It must be a JSON array of objects (e.g., [{"key": "a", "value": "b"}]) or a single JSON object (e.g., {"a": "b"}).');
+                                throw new Error('is not in a supported format. It must be a JSON array (key/value or opusID/stringValue) or a simple JSON object.');
                             }
                             
                             return { lang, data: translationData };
@@ -67,14 +105,16 @@ export const processZipFile = (file: File): Promise<{ blob: Blob; preview: strin
             });
 
             if (sourceFilePromises.length === 0) {
-                throw new Error("No valid 'source.json' files found. Ensure the ZIP file has the correct structure (e.g., 'en-US/trunk/opus_jsons/.../source.json').");
+                throw new Error("No valid translation files found. Ensure the ZIP file contains either language-named JSON files (e.g., 'en-US.json') or follows a structure like 'en-US/trunk/opus_jsons/source.json' or 'en-US/trunk/opus_jsons/.../source.json'.");
             }
 
             const allLanguageData = await Promise.all(sourceFilePromises);
 
             const mergedData = new Map();
+            const foundLangs = new Set();
 
             for (const { lang, data } of allLanguageData) {
+                foundLangs.add(lang);
                 for (const item of data) {
                     if (!mergedData.has(item.key)) {
                         mergedData.set(item.key, {});
@@ -86,12 +126,42 @@ export const processZipFile = (file: File): Promise<{ blob: Blob; preview: strin
                 }
             }
             
+            // Sort keys alphabetically
             const sortedKeys = Array.from(mergedData.keys()).sort();
+            
+            // Sort found languages based on the predefined order, ensuring en-US is always first
+            const sortedLangs = Array.from(foundLangs).sort((a, b) => {
+                // Requirement: en-US always comes first
+                if (a === 'en-US') return -1;
+                if (b === 'en-US') return 1;
 
-            const finalResult = sortedKeys.map(key => ({
-                key,
-                ...mergedData.get(key)
-            }));
+                const indexA = LANGUAGE_ORDER.indexOf(a);
+                const indexB = LANGUAGE_ORDER.indexOf(b);
+
+                if (indexA !== -1 && indexB !== -1) {
+                    return indexA - indexB; // Both are in the predefined list
+                }
+                if (indexA !== -1) {
+                    return -1; // Only A is in the list, so A comes first
+                }
+                if (indexB !== -1) {
+                    return 1; // Only B is in the list, so B comes first
+                }
+                return a.localeCompare(b); // Neither is in the list, sort alphabetically
+            });
+
+            // Build the final result with sorted keys and sorted languages
+            const finalResult = sortedKeys.map(key => {
+                const entry = { key };
+                const languageValues = mergedData.get(key);
+                for (const lang of sortedLangs) {
+                    // Check if the key has a translation for this language
+                    if (languageValues.hasOwnProperty(lang)) {
+                        entry[lang] = languageValues[lang];
+                    }
+                }
+                return entry;
+            });
             
             const fullJsonString = JSON.stringify(finalResult, null, 2);
             const blob = new Blob([fullJsonString], { type: 'application/json' });
@@ -100,7 +170,7 @@ export const processZipFile = (file: File): Promise<{ blob: Blob; preview: strin
             let preview = fullJsonString;
 
             if (fullJsonString.length > PREVIEW_LENGTH) {
-                preview = fullJsonString.substring(0, PREVIEW_LENGTH) + '\\n\\n[...]\\n\\n--- CONTENT TRUNCATED ---\\n\\nThe full file is available for download.';
+                preview = fullJsonString.substring(0, PREVIEW_LENGTH) + '\\n\\n[...]\\n\\n--- CONTENT TRUNCATED ---\\n\\n\\nThe full file is available for download.';
             }
 
             return { blob, preview };
